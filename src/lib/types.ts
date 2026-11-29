@@ -1,0 +1,741 @@
+/** Domain model for PlateWatch. All timestamps are epoch milliseconds (UTC). */
+
+export type ListType = 'allow' | 'timed' | 'hot' | 'permit_zone';
+
+/**
+ * Where a list came from (WF-S26 OQ26-5, owner decision 23/11/2026).
+ * - `system`: applied to the device from outside — imported from a file today; in EnforcementMAPS,
+ *   published from the CommandMAPS dashboard by a team leader or parking services management.
+ * - `officer`: created on the device by the officer for their patrol (a daily digital chalking list).
+ * Lists saved before this field existed have none and are treated as `officer` lists with no day.
+ */
+export type ListOrigin = 'system' | 'officer';
+
+export interface ListSource {
+  origin: ListOrigin;
+  /** File name(s) a system list was imported from, joined with ", ". */
+  importedFrom?: string;
+  /** When a system list was last imported or updated by an import. */
+  importedAt?: number;
+  /** Officer lists: the local day ("YYYY-MM-DD") the list was created for. */
+  serviceDay?: string;
+}
+
+export interface BaseList {
+  id: string;
+  type: ListType;
+  name: string;
+  notes: string;
+  createdAt: number;
+  updatedAt: number;
+  /** Provenance; absent on lists saved before it existed. See `lib/listPolicy.ts`. */
+  source?: ListSource;
+}
+
+/* ───────────────────────────── Vehicle details ───────────────────────────── */
+
+/**
+ * Vehicle details as infringement issuance requires them (owner direction 23/11/2026): Licence
+ * plate (the entry's own plate), Registration type, Make, Type, Colour. The same structure is used
+ * wherever PlateWatch holds a vehicle description (hot lists, permits, the infringement hand-off).
+ */
+export interface VehicleDetails {
+  /** Code from REGISTRATION_TYPES (private, commercial, company, lease, diplomatic, other). */
+  registrationType: string;
+  make: string;
+  /** Vehicle type (body type) code from VEHICLE_TYPES, shown as "Type". */
+  bodyType: string;
+  colour: string;
+  /** State or territory of registration; VIC when not given. */
+  registrationState?: string;
+}
+
+/**
+ * Residential permit types (owner direction 23/11/2026):
+ * - RPA — residential parking area: any time-restricted or paid space within the area.
+ * - RSP — residential street permit: anywhere on the street segment of the registered address.
+ * - RP  — resident permit: directly in front of the registered address.
+ * - FS  — foreshore: free parking in paid foreshore spaces in the council area; time limits apply.
+ * A combination (prefix with COMB, e.g. RPA/COMB/FS) holds every listed type.
+ */
+export type PermitType = 'RPA' | 'RSP' | 'RP' | 'FS';
+
+/* ───────────────────────────── Allow list ───────────────────────────── */
+
+export interface AllowEntry {
+  id: string;
+  /** Plate as entered/displayed (uppercase, spacing removed). */
+  plate: string;
+  /** Strict canonical matching key — see plate.ts. */
+  key: string;
+  /** Free label, e.g. resident name or "Visitor permit". */
+  label: string;
+  /** Permit / authority reference number. */
+  permitNo: string;
+  /** Optional validity window, local date "YYYY-MM-DD" (inclusive). */
+  validFrom: string;
+  validTo: string;
+  addedAt: number;
+  /** Vehicle details held with the permit (licence plate is `plate`). */
+  registrationType?: string;
+  make?: string;
+  bodyType?: string;
+  colour?: string;
+  registrationState?: string;
+  /** Permit types from the permit number prefix (RPA, RSP, RP, FS; COMB for a combination). */
+  permitTypes?: PermitType[];
+  /** Issuing council: user-facing code (com) and, once onboarded, the CivicMAPS linking ID. */
+  council?: { code: string; linkingId?: string };
+  /** Registered address the permit is tied to (RSP: its street segment; RP: in front of it). */
+  address?: { streetNumber: string; street: string };
+  /** Residential parking area the permit applies to, as the issuing council holds it (e.g. "12"). */
+  rpa?: string;
+  /** Streets a street-specific resident permit applies to. */
+  streets?: string[];
+}
+
+export interface AllowList extends BaseList {
+  type: 'allow';
+  entries: AllowEntry[];
+}
+
+/* ───────────────────────────── Timed list ───────────────────────────── */
+
+export type StreetSide = 'both' | 'north' | 'south' | 'east' | 'west' | 'centre' | 'odd' | 'even';
+
+export interface StreetSegment {
+  /** Street the segment is on, e.g. "Smith Street". */
+  street: string;
+  /** Cross street at one end. */
+  fromStreet: string;
+  /** Cross street at the other end. */
+  toStreet: string;
+  side: StreetSide;
+  suburb: string;
+  /**
+   * Part of the side, where signs change part way along: from and to a bay ("Bay 58"), an
+   * address ("234 Little Bourke Street") or a cross street. Absent when the list covers the side.
+   */
+  subFrom?: string;
+  subTo?: string;
+}
+
+/** 0 = Sunday … 6 = Saturday (matches Date#getDay). */
+export type Weekday = 0 | 1 | 2 | 3 | 4 | 5 | 6;
+
+export interface TimedRestriction {
+  id: string;
+  /** Signage code, e.g. "2P", "1/2P", "P15". */
+  code: string;
+  /** Time allowance in minutes. */
+  limitMinutes: number;
+  /** Extra tolerance before a re-sighting is treated as an overstay. */
+  graceMinutes: number;
+  days: Weekday[];
+  /** Local "HH:MM". If end <= start the period crosses midnight. */
+  startTime: string;
+  /** Local "HH:MM" or "24:00". */
+  endTime: string;
+  /** True = restriction applies at all times on the selected days. */
+  allDay: boolean;
+  /** Free description, e.g. "Permit zone 12 excepted". */
+  description: string;
+  /**
+   * The segment's EasyPark areas and PayStay zones that pay for this restriction (values from the
+   * list's payment). Absent or empty: not tied to a payment number.
+   */
+  paidBy?: PaidBy;
+}
+
+/** Payment numbers tied to a restriction or a meter. */
+export interface PaidBy {
+  easyPark: string[];
+  payStay: string[];
+}
+
+/**
+ * A parking meter. It pays for the whole segment (and its parking area) when it lists no numbers,
+ * otherwise for the EasyPark areas and PayStay zones it lists; one meter can serve several.
+ */
+export interface Meter extends PaidBy {
+  /** As printed on the meter, e.g. "GLP1". */
+  id: string;
+}
+
+export interface PaymentAreas {
+  /**
+   * Parking area number (e.g. City of Melbourne): one per road segment, used to pay at the meter
+   * or in EasyPark. A bay's kerb sign is this number followed by the bay number (637 + 58 = 63758).
+   */
+  parkingArea?: string;
+  /** EasyPark area numbers; a segment can have several (e.g. one side changes restriction mid-day). */
+  easyPark: string[];
+  /**
+   * PayStay zones; City of Port Phillip numbers are 3388 + segment number + four digits for the side.
+   * `meter` is only on lists saved before meters were separate (one meter per zone entry);
+   * normalisePayment moves it into `meters`.
+   */
+  payStay: { zone: string; meter?: string }[];
+  /** Meters on this segment and what each pays for. */
+  meters?: Meter[];
+}
+
+export interface BayPoint {
+  bay: number;
+  lat: number;
+  lng: number;
+  /** Kerb plate number, when the council does not number plates as parking area + bay. */
+  sign?: string;
+}
+
+/** A signed control without a time allowance; kept for reference and export, not timed. */
+export interface UntimedControl {
+  /** civicmaps.kerbside_release rule type: no_stopping, no_parking, permit_zone, loading_zone… */
+  control: 'time_limit' | 'metered' | 'ticket' | 'loading_zone' | 'permit_zone' | 'no_stopping' | 'no_parking' | 'clearway' | 'bus_zone' | 'taxi_zone' | 'accessible' | 'works_zone' | 'other';
+  /** As shown, e.g. "No stopping", "Loading zone (no time limit given)". */
+  label: string;
+  days: Weekday[];
+  allDay: boolean;
+  startTime: string;
+  endTime: string;
+  description: string;
+}
+
+export interface TimedList extends BaseList {
+  payment?: PaymentAreas;
+  type: 'timed';
+  /** Internal patrol zone / enforcement area number, e.g. "9". Home groups and filters lists by it. */
+  patrolZone?: string;
+  /** Operational name of the patrol zone used day to day, e.g. "Flagstaff". */
+  patrolZoneName?: string;
+  /** Residential permit area, e.g. "12". */
+  rpa?: string;
+  /** Council road segment ID (e.g. City of Melbourne road corridor 20055). */
+  roadSegmentId?: string;
+  /** Bay numbers in this list; with the parking area they make each bay's kerb sign (645 + 58). */
+  bays?: number[];
+  /** Bay positions (WGS84) where known, with the kerb plate number when it is not area + bay. */
+  bayPoints?: BayPoint[];
+  /** Signs on this stretch with no time allowance (No Stopping, No Parking, Permit Zone…). */
+  untimedControls?: UntimedControl[];
+  /**
+   * The extent this list came from in a civicmaps.kerbside_release: "<segment_id>:<side>:<part>".
+   * Re-imports match on it before street names; exports keep it.
+   */
+  externalId?: string;
+  /** What users see for the segment: council code + asset ID (com-20567), or + asset name until it has one. */
+  displayId?: string;
+  segment: StreetSegment;
+  restrictions: TimedRestriction[];
+  /** Linked allow lists (e.g. residential permits) exempt on this segment. */
+  allowListIds: string[];
+}
+
+/* ────────────────────────────── Hot list ────────────────────────────── */
+
+export const RISK_TAGS = [
+  'aggressive',
+  'previous_assault',
+  'spitting',
+  'verbal_abuse',
+  'threats',
+  'weapon_sighted',
+  'flees_evades',
+  'other',
+] as const;
+export type RiskTag = (typeof RISK_TAGS)[number];
+
+export const RISK_TAG_LABELS: Record<RiskTag, string> = {
+  aggressive: 'Aggressive',
+  previous_assault: 'Previous assault',
+  spitting: 'Spitting',
+  verbal_abuse: 'Verbal abuse',
+  threats: 'Threats / intimidation',
+  weapon_sighted: 'Weapon sighted',
+  flees_evades: 'Flees / evades',
+  other: 'Other',
+};
+
+export type RiskLevel = 'caution' | 'high' | 'extreme';
+
+export const RISK_LEVEL_LABELS: Record<RiskLevel, string> = {
+  caution: 'Caution',
+  high: 'High risk',
+  extreme: 'Extreme risk',
+};
+
+export interface HotEntry {
+  id: string;
+  plate: string;
+  key: string;
+  risks: RiskTag[];
+  riskLevel: RiskLevel;
+  /** Vehicle details (licence plate is `plate`). */
+  registrationType: string;
+  make: string;
+  bodyType: string;
+  colour: string;
+  /** Not part of the vehicle-details structure: kept only on entries saved before it; shown in notes. */
+  model?: string;
+  notes: string;
+  /**
+   * Brief instruction with its cause, shown first on the hot-list pop-up (owner 25/11/2026), e.g.
+   * "Do not approach — prior aggressive male driver interaction".
+   */
+  alertMessage?: string;
+  /** Registered owner description where known (personal information). */
+  ownerDescription?: string;
+  addedAt: number;
+}
+
+export interface HotList extends BaseList {
+  type: 'hot';
+  entries: HotEntry[];
+}
+
+export interface PermitZoneList extends BaseList {
+  type: 'permit_zone';
+  segment: StreetSegment;
+  councilCode: string;
+  rpa: string;
+}
+
+export type PlateList = AllowList | TimedList | HotList | PermitZoneList;
+
+/* ─────────────────────────── Capture metadata ─────────────────────────── */
+
+export interface GeoFix {
+  latitude: number;
+  longitude: number;
+  /** Horizontal accuracy radius in metres (95% confidence per W3C spec). */
+  accuracy: number;
+  altitude: number | null;
+  altitudeAccuracy: number | null;
+  heading: number | null;
+  speed: number | null;
+  /** When the fix was produced (epoch ms). */
+  timestamp: number;
+}
+
+export interface CaptureMeta {
+  payment?: PaymentAreas;
+  /** The signed rule in force when this evidence was captured, frozen for history. */
+  restrictionSnapshot?: RestrictionSnapshot;
+  /** Non-secret payment-provider identifiers applicable to this saved scan. */
+  paymentProviderSnapshot?: PaymentProviderSnapshot;
+  /** Device clock at shutter (epoch ms). */
+  capturedAt: number;
+  /** Device local time with UTC offset, ISO 8601, e.g. 2026-11-20T09:14:03.120+11:00 */
+  capturedAtLocal: string;
+  /** IANA zone, e.g. Australia/Melbourne. */
+  timeZone: string;
+  location: GeoFix | null;
+  /** Age of the fix relative to capture, ms. */
+  locationAgeMs: number | null;
+  userAgent: string;
+}
+
+export interface RestrictionSnapshot {
+  id: string;
+  code: string;
+  limitMinutes: number;
+  graceMinutes: number;
+  days: Weekday[];
+  allDay: boolean;
+  startTime: string;
+  endTime: string;
+  description: string;
+  appliesFrom: number;
+  appliesUntil: number;
+  roadSegmentId?: string;
+  side: StreetSide;
+  parkingAreaId: string;
+}
+
+export interface PaymentProviderSnapshot {
+  provider: string;
+  enabled: boolean;
+  areaNumber?: string;
+  parkingZone?: string;
+  meterId?: string;
+}
+
+/* ─────────────────────────────── Records ─────────────────────────────── */
+
+export type ScanOutcome =
+  | "reviewed"
+  | 'recorded' // first sighting in segment — allowance clock started
+  | 'within_allowance' // re-sighting, still inside allowance
+  | 'overstay' // re-sighting, allowance (+grace) exceeded
+  | 'hot_sighting' // hot list match evidence
+  | 'permit_unconfirmed' // no applicable permit confirmed during this permit-zone check
+  | 'permit_valid' // officer confirmed a permit exempts the vehicle here — sighting recorded, no allowance clock
+  | 'flag_confirmed'; // known disability / emergency vehicle confirmed on check — recorded, no allowance clock
+
+/** Where a look-alike candidate came from (WF-S28). */
+export type LookalikeSource = 'timed' | 'hot' | 'allow';
+/** The officer's choice on a look-alike candidate (WF-S28). */
+export type LookalikeChoice = 'same' | 'different' | 'hot_confirmed' | 'not_hot' | 'permit_plate' | 'not_permit';
+
+/**
+ * A look-alike candidate shown to the officer and what they chose (WF-S28). Every candidate shown
+ * is kept (OQ28-7); `readAs` is always the plate as read on this scan.
+ */
+export interface LookalikeLink {
+  readAs: string;
+  candidatePlate: string;
+  source: LookalikeSource;
+  /** Timed: observation id; hot: hot-list entry id; allow: allow entry id. */
+  candidateId: string;
+  choice: LookalikeChoice;
+  decidedAt: number;
+}
+
+/** Requirements §11: what PlateWatch stores back after the EnforcementMAPS wizard. */
+export interface InfringementRecord {
+  status: 'allocated' | 'cancelled' | 'issued' | 'void_requested' | 'voided';
+  /** 'pending' while statements wait in the handset queue; 'rejected' if the server refused them. */
+  sync: 'pending' | 'synced' | 'rejected';
+  pinSource: 'device';
+  handoffId: string;
+  /** Infringement number (I-N, 20 digits). */
+  number: string;
+  offenceCode: string;
+  offenceOverridden: boolean;
+  timeFrom: number;
+  timeTo: number;
+  issuedAt?: number;
+  officerNumber: string;
+  /** Derived internal 702 classification (702 / 702e, owner 25/11/2026); never shown as a code. */
+  internalVariant?: 'no_payment' | 'expired_session' | 'unknown';
+  /** This number replaced an earlier one on the same sighting (void + reissue, no approval). */
+  reissueOf?: string;
+  /** Void requested without a reissue: waits for supervisor approval in CommandMAPS (23/11/2026). */
+  voidRequest?: { reason: VoidReason; note?: string; requestedAt: number; decidedAt?: number; decision?: 'approved' | 'rejected'; decidedBy?: string };
+  /** Customer payment recorded by the infringement system (development backend: simulated). */
+  paidAt?: number;
+  /** Why the server refused the signed statements, when `sync` is 'rejected'. */
+  syncError?: string;
+}
+
+/** Owner examples (23/11/2026). Incorrect details go through a reissue instead. */
+export type VoidReason = 'officer_error' | 'permit_displayed' | 'incorrect_offence' | 'incorrect_vehicle_details' | 'non_conforming_signage' | 'other';
+
+export interface SignedStatementJson {
+  statement: Record<string, unknown>;
+  signature: string;
+  hash: string;
+}
+
+/** What the development host uploads for one infringement number. */
+export interface IssueBundle {
+  keyId: string;
+  allocation: SignedStatementJson;
+  /** Issue (or cancel) statement over the record. */
+  closing?: SignedStatementJson;
+  /** The issued record (absent for a cancelled number). */
+  record?: IssuedRecord;
+}
+
+/** The infringement as issued in the wizard; its canonical SHA-256 is signed by the issue statement. */
+export interface IssuedRecord {
+  number: string;
+  handoffId: string;
+  handoff: Record<string, unknown>;
+  offenceCode: '701' | '702';
+  offenceOverridden: boolean;
+  internalVariant?: 'no_payment' | 'expired_session' | 'unknown';
+  /** ISO 8601 with offset. */
+  timeFrom: string;
+  timeTo: string;
+  issuedAt: string;
+  notes: string;
+  evidenceOverride?: { reason: string };
+  vehicle: Record<string, unknown>;
+  officerNumber: string;
+  reissueOf?: string;
+  reissueReason?: VoidReason;
+}
+
+/** Where the officer checked payment (WF-S30). */
+export type PaymentSource = 'easypark' | 'paystay' | 'meter' | 'ticket' | 'other';
+
+export interface PaymentLookupSnapshot {
+  status: 'paid' | 'not_found' | 'offline' | 'disabled';
+  provider: string;
+  checkedAt: number;
+  source?: PaymentSource;
+  sourceRef?: string;
+  paidFrom?: number;
+  paidTo?: number;
+  message?: string;
+}
+
+/** The officer's payment check on a first sighting in a paid space (WF-S30). */
+export interface PaymentCheck {
+  status: 'paid' | 'not_found';
+  source: PaymentSource;
+  /** The number checked, e.g. "7514" (EasyPark area) or a meter ID. */
+  sourceRef?: string;
+  /** Epoch ms; paidTo required when status is 'paid'. */
+  paidFrom?: number;
+  paidTo?: number;
+  checkedAt: number;
+  /** Officer number. */
+  checkedBy: string;
+  /** Automatic provider result retained even when the officer enters a separate manual check. */
+  lookup?: PaymentLookupSnapshot;
+  /** Required when manual and provider results disagree. */
+  resolution?: { selected: 'manual' | 'lookup'; approvedBy: string; approvedAt: number };
+  /** Earlier paid-to values when updated at a later scan (top-up, OQ30-1). */
+  history?: { paidTo: number; checkedAt: number; checkedBy: string }[];
+}
+
+export interface ScanRecord {
+  revisions?: {at:number; plate:string; outcome:ScanOutcome}[];
+  /** Officer's payment check (first sighting in a paid space, WF-S30). */
+  payment?: PaymentCheck;
+  /** Automatic result, including unavailable/disabled states, for this scan. */
+  paymentLookup?: PaymentLookupSnapshot;
+  /** Infringement issued (or started and cancelled) from this scan, stored back from EnforcementMAPS (WF-S31). */
+  infringement?: InfringementRecord;
+  /** Earlier infringements on this sighting, newest last (voided by a reissue, or cancelled reissues). */
+  infringementHistory?: InfringementRecord[];
+  /** Look-alike candidates shown before this scan was recorded, with the officer's choices (WF-S28). */
+  lookalikes?: LookalikeLink[];
+  /** Overstay alert dismissed by the officer after checking the vehicle. */
+  alertDismissal?: { reason: DismissReason; at: number };
+  /** Known-vehicle check on this scan: confirmed (tag kept) or not confirmed (tag removed). */
+  flagCheck?: { kind: PlateFlagKind; result: 'confirmed' | 'removed' };
+  /** Why the scan started no clock: the permit the officer accepted, or an earlier dismissal. */
+  exemption?: { by: 'permit'; permitNo: string; listName: string; status: string } | { by: 'dismissed_earlier'; reason: DismissReason };
+  amendmentResult?: string;
+  amendmentMatches?: string[];
+  id: string;
+  listId: string;
+  /** Observation this scan belongs to (timed lists only). */
+  observationId: string | null;
+  plate: string;
+  key: string;
+  /** Raw OCR text before officer correction. */
+  ocrText: string;
+  /** Tesseract mean confidence 0–100 (null for ML Kit and patrol readings, and manual entry). */
+  ocrConfidence: number | null;
+  /** Engine that read the plate; null when typed. Absent on records saved before 21 Nov 2026. */
+  ocrEngine?: 'tesseract' | 'mlkit' | 'patrol' | null;
+  /** True when the officer changed the OCR result before checking. */
+  corrected: boolean;
+  outcome: ScanOutcome;
+  meta: CaptureMeta;
+  /** JPEG with EXIF GPS + DateTimeOriginal embedded. */
+  image: Blob;
+  thumb: Blob;
+  /** Hex SHA-256 of `image` bytes, computed at capture. */
+  sha256: string;
+  createdAt: number;
+}
+
+/**
+ * A patrol capture the officer dismissed at review (sign text, a misread, a vehicle not of
+ * interest). Kept in one global list, apart from every plate list: it starts no timing and
+ * matches nothing, but the frame and its metadata stay available until deleted or purged.
+ */
+export interface DismissedCapture {
+  id: string;
+  /** Plate field as it stood when dismissed (the reading, or the officer's edit). */
+  plate: string;
+  ocrText: string;
+  ocrEngine: ScanRecord['ocrEngine'];
+  /** List the capture was being reviewed for; the list may since have been deleted. */
+  intendedListId: string;
+  intendedListName: string;
+  meta: CaptureMeta;
+  image: Blob;
+  thumb: Blob;
+  sha256: string;
+  /** When it was dismissed. */
+  createdAt: number;
+}
+
+/** `dismissed`: an overstay alert the officer dismissed with a reason (see DismissReason). */
+/** `issued`: closed by an infringement issued from this sighting (WF-S31 31f.2). */
+export type ObservationStatus = 'active' | 'expired' | 'reset' | 'dismissed' | 'issued';
+
+/** Why an officer dismissed an overstay alert after checking the vehicle. */
+export type DismissReason = 'disability_permit' | 'emergency_vehicle' | 'permit_displayed';
+
+/** A plate tagged after a disability-permit or emergency-services dismissal. */
+export type PlateFlagKind = 'disability' | 'emergency';
+
+/**
+ * Plate record tag: from the next day on, every scan of this plate on a timed list asks the
+ * officer to check the vehicle (Confirmed keeps the tag, no timer; Dismiss removes it, timer runs).
+ */
+export interface PlateFlag {
+  /** plateKey(plate). */
+  key: string;
+  plate: string;
+  kind: PlateFlagKind;
+  createdAt: number;
+  /** Scan whose dismissal created the tag. */
+  sourceScanId: string;
+  /** Local day ("YYYY-MM-DD") the vehicle was last confirmed; scans that day need no check. */
+  confirmedDay: string;
+}
+
+/**
+ * An observation is the "chalk" for one vehicle in one timed segment: it
+ * starts at the first sighting and lasts until the restriction period that
+ * was in force at that moment ends (or the officer resets it).
+ */
+export interface Observation {
+  id: string;
+  listId: string;
+  /** Stable street-side + parking-area identity used to share/reset chalks across lists. */
+  chalkingContextKey?: string;
+  parkingAreaId?: string;
+  segmentSnapshot?: StreetSegment;
+  restrictionSnapshot?: RestrictionSnapshot;
+  paymentSnapshot?: PaymentAreas;
+  plate: string;
+  key: string;
+  firstScanId: string;
+  lastScanId: string;
+  startedAt: number;
+  restrictionId: string;
+  restrictionCode: string;
+  limitMinutes: number;
+  graceMinutes: number;
+  /** startedAt + limit. */
+  allowanceEndsAt: number;
+  /** End of the restriction period instance the observation started in. */
+  windowEndsAt: number;
+  status: ObservationStatus;
+  overstayFlaggedAt: number | null;
+  closedAt: number | null;
+  scanCount: number;
+  /** Set when status is `dismissed`. */
+  dismissReason?: DismissReason;
+  /** Scans that joined this timing through a look-alike link ("Same vehicle", WF-S28). */
+  linkedScanIds?: string[];
+  /** A valid FS permit in a paid foreshore space: no payment required (no payment check, never 702); time limits apply. */
+  paymentWaived?: 'foreshore';
+  /** Payment check result carried forward from the first scan so a re-scan can compare (WF-S30). */
+  payment?: { status: 'paid' | 'not_found'; paidTo?: number };
+  /**
+   * Disability permit displayed: the allowance is twice the signed time (timed and paid + timed
+   * spaces). `limitMinutes` / `allowanceEndsAt` hold the doubled values; this keeps the signed one.
+   */
+  concession?: { kind: 'disability'; baseLimitMinutes: number };
+}
+
+export interface Settings {
+  /** Auto-delete scan records older than N days (0 = never). */
+  retentionDays: number;
+  /** Require a GPS fix before a scan can be checked. */
+  requireLocation: boolean;
+  /** Warn when the GPS accuracy radius exceeds this many metres. */
+  accuracyWarnMetres: number;
+  vibrate: boolean;
+  sound: boolean;
+  /** Last camera zoom the officer chose; reused by the scan and patrol cameras. */
+  cameraZoom: number;
+  /** Record field diagnostics on this device (see src/lib/diagnostics.ts). */
+  diagnostics: boolean;
+  /** Home: patrol zone shown (null = all zones, '' = lists without a zone). */
+  listZoneFilter: string | null;
+  /** CivicMAPS display theme: light civic surfaces, or the design system's low-light dark theme. */
+  theme: 'light' | 'dark';
+  /**
+   * Officer number for hot-list acknowledgements and payment checks (WF-S29 OQ29-4). Development
+   * build only: EnforcementMAPS supplies it from the operating context. Empty until set.
+   */
+  officerNumber: string;
+  /**
+   * PlateWatch backend (development and field testing, `docs/BACKEND.md`): base URL and device
+   * token. Empty = standalone. Inside EnforcementMAPS the host connection is used instead.
+   */
+  backendUrl: string;
+  backendToken: string;
+}
+
+export const DEFAULT_SETTINGS: Settings = {
+  retentionDays: 0,
+  requireLocation: false,
+  accuracyWarnMetres: 25,
+  vibrate: true,
+  sound: true,
+  cameraZoom: 1,
+  // On during the development field-test stage; turn the default off before production.
+  diagnostics: true,
+  listZoneFilter: null,
+  theme: 'light',
+  officerNumber: '',
+  backendUrl: '',
+  backendToken: '',
+};
+
+/* ─────────────────────────── Hot-list entry log (WF-S29) ─────────────────────────── */
+
+/**
+ * The officer's safety acknowledgement on the hot-list pop-up (owner 25/11/2026):
+ * - `safe_clear` — SAFE & CLEAR: the officer is safe and has left the road segment where the vehicle is.
+ * - `code1` — CODE 1: duress; the whole branch is alerted.
+ */
+export type HotHitResponse = 'safe_clear' | 'code1';
+
+/** Kept for events saved before 25/11/2026. */
+export type HotAlertRecipient = 'dispatch' | 'compliance_coordinator';
+
+/** A hot-list hit as reported to the backend (opens the officer-safety pop-up). */
+export interface HotHitPayload {
+  id: string;
+  plate: string;
+  hotListEntryId: string;
+  scanId: string | null;
+  at: number;
+  /** When a soft Code 1 is raised if the officer has not acknowledged. */
+  ackDeadline: number;
+  officerNumber: string;
+  location: { lat: number; lng: number; accuracyM: number } | null;
+  entry: { make: string; type: string; colour: string; riskLevel: string; risks: string[]; alertMessage?: string; ownerDescription?: string };
+  where?: { listId: string; listName: string; displayId?: string };
+}
+
+/**
+ * One event on a hot-list entry's log, saved on the device (sightings are the `hot_sighting`
+ * scan records themselves):
+ * - `hit`: the pop-up opened for this plate (time, location, officer); `hit` holds what the backend logs.
+ * - `acknowledged`: the officer answered the pop-up — SAFE & CLEAR or CODE 1 — with an optional note.
+ * - `lookalike_not_matched`: the officer decided a look-alike was not the hot-list vehicle (WF-S28 28e.5).
+ */
+export interface HotListEvent {
+  id: string;
+  kind: 'hit' | 'acknowledged' | 'lookalike_not_matched';
+  /** Hot-list entry plate. */
+  plate: string;
+  key: string;
+  hotListId: string;
+  hotListEntryId: string;
+  /** The scan this event belongs to (the hot_sighting record). */
+  scanId: string | null;
+  /** Epoch ms (device clock). */
+  at: number;
+  /** ISO 8601 with offset, e.g. 2026-11-21T10:41:07.402+11:00. */
+  atLocal: string;
+  officerNumber: string;
+  location: { lat: number; lng: number; accuracyM: number } | null;
+  device: string;
+  /** Plate as read, for a look-alike decision. */
+  readAs?: string;
+  /** The hit this event belongs to (acknowledged). */
+  hitId?: string;
+  hit?: HotHitPayload;
+  response?: HotHitResponse;
+  /** Optional free text from the officer, kept on the plate's history. */
+  note?: string;
+  /** The deadline passed before the officer answered (a soft Code 1 was raised). */
+  late?: boolean;
+  /** Events saved before 25/11/2026. */
+  notification?: { severity: 'soft_code1'; recipients: HotAlertRecipient[]; status: 'queued' | 'sent'; attempts: number; lastAttemptAt?: number; sentAt?: number };
+}

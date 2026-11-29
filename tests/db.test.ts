@@ -1,0 +1,287 @@
+import { openDB } from 'idb';
+import { beforeEach, describe, expect, it } from 'vitest';
+import {
+  clearDismissed,
+  closeDb,
+  deleteDismissed,
+  deleteList,
+  getDismissed,
+  getActiveObservations,
+  getList,
+  getScansForList,
+  purgeScansOlderThan,
+  putList,
+  putLists,
+  getLists,
+  saveDismissed,
+  saveScan,
+  dismissOverstay,
+  getFlag,
+  getFlags,
+  deleteFlag,
+  getObservations,
+  getScan,
+  getOutbox,
+  removeOutbox,
+  setOutboxHook,
+  enqueueAll,
+} from '../src/lib/db';
+import { applyDismissal } from '../src/lib/dismissal';
+import { newObservation } from '../src/lib/engine';
+import type { DismissedCapture, ScanRecord } from '../src/lib/types';
+import { allow, at, r2P, timed } from './fixtures';
+
+const scan = (id: string, listId: string, createdAt: number, observationId: string | null = null): ScanRecord => ({
+  id,
+  listId,
+  observationId,
+  plate: 'ABC123',
+  key: 'ABC123',
+  ocrText: 'ABC123',
+  ocrConfidence: 90,
+  corrected: false,
+  outcome: 'recorded',
+  meta: { capturedAt: createdAt, capturedAtLocal: '', timeZone: 'Australia/Melbourne', location: null, locationAgeMs: null, userAgent: 'test' },
+  image: new Blob(['jpeg'], { type: 'image/jpeg' }),
+  thumb: new Blob(['jpeg'], { type: 'image/jpeg' }),
+  sha256: 'x',
+  createdAt,
+});
+
+beforeEach(async () => {
+  await closeDb();
+  await new Promise<void>((res, rej) => {
+    const req = indexedDB.deleteDatabase('platewatch');
+    req.onsuccess = () => res();
+    req.onerror = () => rej(req.error);
+  });
+});
+
+describe('db', () => {
+  it('retention purge keeps scans with an issued infringement and their timing (WF-S31 IR-23)', async () => {
+    const list = timed();
+    await putList(list);
+    const old = at(2026, 1, 1, 9);
+    const obs = { ...newObservation({ id: 'o1', list, plate: 'ABC123', scanId: 's1', at: old, instance: { restriction: r2P(), start: old, end: old + 3600_000 } }), status: 'issued' as const, closedAt: old };
+    await saveScan({ ...scan('s1', list.id, old, 'o1'), infringement: { status: 'issued', sync: 'synced', pinSource: 'device', handoffId: 'h', number: '04471261121001836393', offenceCode: '701', offenceOverridden: false, timeFrom: old, timeTo: old, officerNumber: '4471' } }, obs);
+    await saveScan(scan('s2', list.id, old));
+    expect(await purgeScansOlderThan(30, at(2026, 11, 1))).toBe(1);
+    expect(await getScan('s1')).toBeDefined();
+    expect(await getScan('s2')).toBeUndefined();
+    expect((await getObservations(list.id)).map((o) => o.id)).toEqual(['o1']);
+  });
+
+  it('a disability dismissal keeps the timing running against twice the allowance', async () => {
+    const list = timed();
+    await putList(list);
+    const t = at(2026, 11, 16, 9);
+    const obs = newObservation({ id: 'o1', list, plate: 'ABC123', scanId: 's1', at: t, instance: { restriction: r2P(), start: t, end: t + 9 * 3600_000 } });
+    const s2 = { ...scan('s2', list.id, t + 7_500_000, 'o1'), outcome: 'overstay' as const };
+    await saveScan(scan('s1', list.id, t, 'o1'), obs);
+    await dismissOverstay(applyDismissal({ scan: s2, observation: obs, reason: 'disability_permit', at: t + 7_600_000 }));
+    expect(await getActiveObservations(list.id)).toEqual([expect.objectContaining({ limitMinutes: 240, concession: { kind: 'disability', baseLimitMinutes: 120 } })]);
+    expect(await getFlag('ABC123')).toMatchObject({ kind: 'disability' });
+  });
+
+  it('dismissing an overstay keeps the scan with its reason, closes the timing and tags the plate in one go', async () => {
+    const list = timed();
+    await putList(list);
+    const t = at(2026, 11, 16, 9);
+    const obs = newObservation({ id: 'o1', list, plate: 'ABC123', scanId: 's1', at: t, instance: { restriction: r2P(), start: t, end: t + 9 * 3600_000 } });
+    const s2 = scan('s2', list.id, t + 7_500_000, 'o1');
+    await saveScan(scan('s1', list.id, t, 'o1'), obs);
+    await saveScan({ ...s2, outcome: 'overstay' }, obs);
+    await dismissOverstay(applyDismissal({ scan: { ...s2, outcome: 'overstay' }, observation: obs, reason: 'emergency_vehicle', at: t + 7_600_000 }));
+    expect((await getScan('s2'))?.alertDismissal?.reason).toBe('emergency_vehicle');
+    expect((await getObservations(list.id))[0]).toMatchObject({ status: 'dismissed', dismissReason: 'emergency_vehicle' });
+    expect(await getActiveObservations(list.id)).toHaveLength(0);
+    expect(await getFlag('ABC123')).toMatchObject({ kind: 'emergency', confirmedDay: '2026-11-16' });
+    await deleteFlag('ABC123');
+    expect(await getFlags()).toEqual([]);
+  });
+
+  it('persists a scan and its observation atomically', async () => {
+    const list = timed();
+    await putList(list);
+    const t = at(2026, 11, 16, 9);
+    const obs = newObservation({ id: 'o1', list, plate: 'ABC123', scanId: 's1', at: t, instance: { restriction: r2P(), start: t, end: t + 3600_000 } });
+    await saveScan(scan('s1', list.id, t, 'o1'), obs);
+    expect(await getActiveObservations(list.id)).toHaveLength(1);
+    expect(await getScansForList(list.id)).toHaveLength(1);
+  });
+
+  it('deleting an allow list unlinks it from timed lists', async () => {
+    await putList(allow(['RES001']));
+    await putList(timed());
+    await deleteList('allow-1');
+    const t = await getList('timed-1');
+    expect(t?.type === 'timed' && t.allowListIds).toEqual([]);
+  });
+
+  it('deleting a timed list cascades to scans and observations', async () => {
+    const list = timed();
+    await putList(list);
+    const t = at(2026, 11, 16, 9);
+    const obs = newObservation({ id: 'o1', list, plate: 'ABC123', scanId: 's1', at: t, instance: { restriction: r2P(), start: t, end: t + 3600_000 } });
+    await saveScan(scan('s1', list.id, t, 'o1'), obs);
+    await deleteList(list.id);
+    expect(await getScansForList(list.id)).toHaveLength(0);
+    expect(await getActiveObservations(list.id)).toHaveLength(0);
+  });
+
+  it('purges records older than the retention period', async () => {
+    const now = at(2026, 11, 20, 12);
+    await saveScan(scan('old', 'l', now - 40 * 86_400_000));
+    await saveScan(scan('new', 'l', now - 1 * 86_400_000));
+    expect(await purgeScansOlderThan(30, now)).toBe(1);
+    expect((await getScansForList('l')).map((s) => s.id)).toEqual(['new']);
+  });
+});
+
+it('rechecks a corrected first sighting and preserves capture time, original image and payment snapshot', async () => {
+  const { correctRecord } = await import('../src/lib/corrections');
+  const payment = {easyPark:['010'],payStay:[{zone:'020',meter:'03'}]};
+  const list = timed({payment});
+  await putList(list);
+  const t = at(2026,11,16,10);
+  const obs = newObservation({id:'o',list,plate:'ABC123',scanId:'s',at:t,instance:{restriction:r2P(),start:t,end:t+3600000}});
+  const original = scan('s',list.id,t,'o');
+  original.meta.payment = payment;
+  await saveScan(original,obs);
+  await putList({...list,payment:{easyPark:[],payStay:[]}});
+  await putList(allow(['ABQ123']));
+  await correctRecord('s','ABQ123','ABC123');
+  const [edited] = await getScansForList(list.id);
+  expect(edited).toMatchObject({plate:'ABQ123',sha256:original.sha256,meta:{payment,capturedAt:t},
+    observationId:null,amendmentResult:'timed_exempt',revisions:[{plate:'ABC123'}]});
+  expect(await getActiveObservations(list.id)).toHaveLength(0);
+});
+
+describe('void request with its local status (one transaction)', () => {
+  it('saveScan queues extra jobs with the scan, and requestVoid leaves both the status and the request queued', async () => {
+    const list = timed();
+    const issued = { ...scan('sV', list.id, at(2026, 11, 25, 9)), infringement: { status: 'issued' as const, sync: 'synced' as const, pinSource: 'device' as const, handoffId: 'h', number: '04471261125001000000', offenceCode: '702' as const, offenceOverridden: false, timeFrom: 0, timeTo: 0, officerNumber: '4471' } };
+    await saveScan(issued, undefined, [{ kind: 'evidence', id: 'sV' }]);
+    expect((await getOutbox()).map((x) => x.key)).toEqual(expect.arrayContaining(['scan:sV', 'evidence:sV']));
+    const { requestVoid } = await import('../src/lib/backend');
+    const next = await requestVoid(issued, 'officer_error', 'wrong plate');
+    expect(next.infringement).toMatchObject({ status: 'void_requested', voidRequest: { reason: 'officer_error' } });
+    expect((await getScan('sV'))?.infringement?.status).toBe('void_requested');
+    expect((await getOutbox()).map((x) => x.key)).toContain('voidRequest:04471261125001000000');
+  });
+});
+
+describe('dismissed patrol captures (global list)', () => {
+  const dismissed = (id: string, createdAt: number, intendedListId = 'L1'): DismissedCapture => ({
+    id,
+    plate: 'CITYOFP',
+    ocrText: 'CITYOFP',
+    ocrEngine: 'patrol',
+    intendedListId,
+    intendedListName: 'york_784',
+    meta: { capturedAt: createdAt, capturedAtLocal: '', timeZone: 'Australia/Melbourne', location: null, locationAgeMs: null, userAgent: 'test' },
+    image: new Blob(['jpeg'], { type: 'image/jpeg' }),
+    thumb: new Blob(['jpeg'], { type: 'image/jpeg' }),
+    sha256: 'x',
+    createdAt,
+  });
+
+  it('keeps dismissed captures out of the intended list and its timing', async () => {
+    const list = timed();
+    await putList(list);
+    await saveDismissed(dismissed('d1', at(2026, 11, 20, 9), list.id));
+    expect(await getScansForList(list.id)).toEqual([]);
+    expect(await getActiveObservations(list.id)).toEqual([]);
+    expect((await getDismissed()).map((d) => d.id)).toEqual(['d1']);
+  });
+
+  it('lists newest first, survives deleting the intended list, and deletes one or all', async () => {
+    const list = timed();
+    await putList(list);
+    await saveDismissed(dismissed('old', at(2026, 11, 20, 9), list.id));
+    await saveDismissed(dismissed('new', at(2026, 11, 20, 10), list.id));
+    await deleteList(list.id);
+    expect((await getDismissed()).map((d) => d.id)).toEqual(['new', 'old']);
+    await deleteDismissed('new');
+    expect((await getDismissed()).map((d) => d.id)).toEqual(['old']);
+    await clearDismissed();
+    expect(await getDismissed()).toEqual([]);
+  });
+
+  it('applies the retention period to dismissed captures too', async () => {
+    const now = at(2026, 11, 30, 9);
+    await saveDismissed(dismissed('stale', now - 10 * 86_400_000));
+    await saveDismissed(dismissed('fresh', now - 86_400_000));
+    expect(await purgeScansOlderThan(7, now)).toBe(1);
+    expect((await getDismissed()).map((d) => d.id)).toEqual(['fresh']);
+  });
+
+  it('upgrades a version 1 database without losing lists or scans', async () => {
+    const v1 = await openDB('platewatch', 1, {
+      upgrade(d) {
+        d.createObjectStore('lists', { keyPath: 'id' }).createIndex('by-type', 'type');
+        const s = d.createObjectStore('scans', { keyPath: 'id' });
+        s.createIndex('by-list', 'listId');
+        s.createIndex('by-observation', 'observationId');
+        s.createIndex('by-created', 'createdAt');
+        const o = d.createObjectStore('observations', { keyPath: 'id' });
+        o.createIndex('by-list', 'listId');
+        o.createIndex('by-list-status', ['listId', 'status']);
+        d.createObjectStore('kv');
+      },
+    });
+    const list = timed();
+    await v1.put('lists', list);
+    await v1.put('scans', scan('s1', list.id, at(2026, 11, 20, 9)));
+    v1.close();
+    expect((await getList(list.id))?.id).toBe(list.id);
+    expect((await getScansForList(list.id)).map((s) => s.id)).toEqual(['s1']);
+    await saveDismissed(dismissed('d1', at(2026, 11, 20, 9)));
+    expect(await getDismissed()).toHaveLength(1);
+  });
+});
+
+describe('putLists (bulk import)', () => {
+  it('saves many lists in one go', async () => {
+    const many = Array.from({ length: 500 }, (_, i) => timed({ id: `t${i}`, name: `Segment ${i}` }));
+    await putLists(many);
+    expect(await getLists()).toHaveLength(500);
+  });
+});
+
+describe('backend outbox (DB v7)', () => {
+  it('queues a scan and its timing in the same transaction, once per record, and signals a sync', async () => {
+    let signals = 0;
+    setOutboxHook(() => (signals += 1));
+    const list = timed();
+    const t = at(2026, 11, 21, 9);
+    const obs = newObservation({ id: 'o1', list, plate: 'ABC123', scanId: 's1', at: t, instance: { restriction: r2P(), start: t, end: t + 3600_000 } });
+    await saveScan(scan('s1', list.id, t, 'o1'), obs);
+    await saveScan(scan('s1', list.id, t, 'o1'), obs);
+    expect((await getOutbox()).map((o) => o.key).sort()).toEqual(['observation:o1', 'scan:s1']);
+    expect(signals).toBe(2);
+    setOutboxHook(null);
+  });
+
+  it('a change made while a send is in flight is not dropped by the stale removal', async () => {
+    const list = timed();
+    const t = at(2026, 11, 21, 9);
+    await saveScan(scan('s1', list.id, t));
+    const [sent] = await getOutbox();
+    await saveScan({ ...scan('s1', list.id, t), plate: 'ABC124' });
+    await removeOutbox(sent!.key, sent!.queuedAt);
+    expect((await getOutbox()).map((o) => o.key)).toEqual(['scan:s1']);
+    const [newer] = await getOutbox();
+    await removeOutbox(newer!.key, newer!.queuedAt);
+    expect(await getOutbox()).toEqual([]);
+  });
+
+  it('send everything queues every record on the device', async () => {
+    const list = timed();
+    await saveScan(scan('s1', list.id, at(2026, 11, 21, 9)));
+    await saveScan(scan('s2', list.id, at(2026, 11, 21, 10)));
+    for (const o of await getOutbox()) await removeOutbox(o.key, o.queuedAt);
+    expect(await enqueueAll()).toBe(2);
+    expect((await getOutbox()).length).toBe(2);
+  });
+});

@@ -1,0 +1,369 @@
+import { html, nothing } from 'lit-html';
+import { createRef, ref } from 'lit-html/directives/ref.js';
+import { createBackup, restoreBackup } from '../../lib/backup';
+import { countDismissed, enqueueAll, purgeScansOlderThan } from '../../lib/db';
+import { backendSettingsChanged, backendState, onBackendChange, registerDevice, syncNow, testConnection } from '../../lib/backend';
+import { clearDiagnostics, countDiagnostics, diagnosticsExport } from '../../lib/diagnostics';
+import { saveFile } from '../../lib/files';
+import { formatLatLng, geo, type GeoState } from '../../lib/geo';
+import { warmUpOcr } from '../../lib/ocr';
+import { deviceTimeZone, formatStamp } from '../../lib/time';
+import type { App, View } from '../app';
+import { banner, header, icon, page, spinner, statusPill } from '../components';
+import { canImportOnDevice, canRemoveTagsOnDevice, policyContext } from '../../lib/listPolicy';
+
+
+type PermState = PermissionState | 'unknown';
+
+async function permission(name: 'camera' | 'geolocation'): Promise<PermState> {
+  try {
+    const r = await navigator.permissions.query({ name: name as PermissionName });
+    return r.state;
+  } catch {
+    return 'unknown';
+  }
+}
+
+export function settingsView(_p: Record<string, string>, app: App): View {
+  const importRef = createRef<HTMLInputElement>();
+  let cameraPerm: PermState = 'unknown';
+  let geoPerm: PermState = 'unknown';
+  let storage: { usage: number; quota: number; persisted: boolean } | null = null;
+  let ocrState: 'idle' | 'loading' | 'ready' | 'error' = 'idle';
+  let geoState: GeoState = { status: 'idle' };
+  let geoTesting = false;
+  let busy = false;
+  let unsubGeo: (() => void) | null = null;
+  let unsubBackend: (() => void) | null = null;
+  let backendTest: { tone: 'active' | 'alert'; text: string } | null = null;
+  let diagCount = 0;
+  let dismissedCount = 0;
+  /** Add the Dismissed list to the next export (off by default; it carries evidence images). */
+  let includeDismissed = false;
+
+  const refresh = async () => {
+    [cameraPerm, geoPerm] = await Promise.all([permission('camera'), permission('geolocation')]);
+    diagCount = await countDiagnostics().catch(() => 0);
+    dismissedCount = await countDismissed().catch(() => 0);
+    if (navigator.storage?.estimate) {
+      const e = await navigator.storage.estimate();
+      storage = { usage: e.usage ?? 0, quota: e.quota ?? 0, persisted: (await navigator.storage.persisted?.()) ?? false };
+    }
+    app.update();
+  };
+
+  const mb = (n: number) => `${(n / 1024 / 1024).toFixed(1)} MB`;
+  const permChip = (s: PermState) => {
+    if (s === 'granted') return statusPill('permit_valid', 'Granted');
+    if (s === 'denied') return statusPill('not_valid', 'Denied');
+    return statusPill('not_in_force', s === 'prompt' ? 'Not yet asked' : s);
+  };
+
+  const exportBackup = async (includeScans: boolean) => {
+    busy = true;
+    app.update();
+    try {
+      const withDismissed = includeDismissed && dismissedCount > 0;
+      const blob = await createBackup(includeScans, __APP_VERSION__, { includeDismissed: withDismissed });
+      const name = `${new Date().toISOString().replace(/[:.]/g, '-')}_platewatch-${includeScans ? 'full' : 'lists'}${withDismissed ? '+dismissed' : ''}.json`;
+      await saveFile(blob, name, 'PlateWatch backup');
+    } catch (e) {
+      app.toast(`Export failed: ${(e as Error).message}`, 'error');
+    } finally {
+      busy = false;
+      app.update();
+    }
+  };
+
+  const exportDiagnostics = async () => {
+    busy = true;
+    app.update();
+    try {
+      const name = `${new Date().toISOString().replace(/[:.]/g, '-')}_platewatch-diagnostics.json`;
+      await saveFile(await diagnosticsExport(__APP_VERSION__), name, 'PlateWatch diagnostics');
+    } catch (e) {
+      app.toast(`Export failed: ${(e as Error).message}`, 'error');
+    } finally {
+      busy = false;
+      app.update();
+    }
+  };
+
+  const clearDiag = async () => {
+    const ok = await app.confirm({
+      title: 'Clear diagnostics',
+      body: `Delete ${diagCount} diagnostic event(s) from this device? Export them first if you need them.`,
+      confirmLabel: 'Clear',
+      danger: true,
+    });
+    if (!ok) return;
+    await clearDiagnostics();
+    await refresh();
+  };
+
+  const importBackup = async (file: File) => {
+    const merge = await app.confirm({
+      title: 'Import backup',
+      body: 'Merge keeps existing lists and adds/updates from the file.\nReplace deletes everything on this device first.',
+      confirmLabel: 'Merge',
+      cancelLabel: 'Replace…',
+    });
+    if (!merge) {
+      const sure = await app.confirm({
+        title: 'Replace all data?',
+        body: 'All lists, scan records and evidence on this device will be deleted and replaced by the backup.',
+        confirmLabel: 'Replace',
+        danger: true,
+      });
+      if (!sure) return;
+    }
+    busy = true;
+    app.update();
+    try {
+      const r = await restoreBackup(await file.text(), merge);
+      app.toast(`Imported ${r.lists} list(s), ${r.scans} scan record(s)${r.dismissed ? ` and ${r.dismissed} dismissed capture(s)` : ''}.`, 'success');
+    } catch (e) {
+      app.toast(`Import failed: ${(e as Error).message}`, 'error');
+    } finally {
+      busy = false;
+      await refresh();
+    }
+  };
+
+  const purgeNow = async () => {
+    const days = app.settings.retentionDays || 30;
+    const ok = await app.confirm({
+      title: `Delete scan records older than ${days} days?`,
+      body: 'Evidence images and metadata older than this will be permanently deleted.',
+      confirmLabel: 'Delete',
+      danger: true,
+    });
+    if (!ok) return;
+    const n = await purgeScansOlderThan(days);
+    app.toast(`Deleted ${n} record(s).`, 'success');
+    await refresh();
+  };
+
+  const testOcr = async () => {
+    ocrState = 'loading';
+    app.update();
+    try {
+      await warmUpOcr();
+      ocrState = 'ready';
+    } catch (e) {
+      console.error(e);
+      ocrState = 'error';
+    }
+    app.update();
+  };
+
+  const testGps = () => {
+    geoTesting = !geoTesting;
+    if (geoTesting) geo.start();
+    else geo.stop();
+    app.update();
+    void refresh();
+  };
+
+  const saveBackend = async (patch: { backendUrl?: string; backendToken?: string }) => {
+    await app.updateSettings(patch);
+    backendTest = null;
+    backendSettingsChanged();
+    app.update();
+  };
+
+  const runBackendTest = async () => {
+    backendTest = null;
+    busy = true;
+    app.update();
+    try {
+      const h = await testConnection();
+      const d = await registerDevice();
+      backendTest = { tone: 'active', text: `Connected · council ${h.council} · server v${h.version} · device key ${d.keyId} ${d.status}` };
+      void syncNow();
+    } catch (e) {
+      backendTest = { tone: 'alert', text: (e as Error).message };
+    }
+    busy = false;
+    app.update();
+  };
+
+  /** PlateWatch backend (docs/BACKEND.md): where the device syncs and how its I-N key stands. */
+  const backendSection = () => {
+    const s = app.settings;
+    const b = backendState();
+    const dev = b.device;
+    return html`<section class="card mt-4 grid gap-3" data-testid="backend">
+      <h2 class="section-title">Backend</h2>
+      <p class="text-sm text-neutral-700">Development and field testing: syncs scans, timings and hot-list events to the PlateWatch backend, sends soft Code 1 alerts to the CommandMAPS console, and issues infringements with numbers signed on this device. Inside EnforcementMAPS the host connection is used instead.</p>
+      <label class="block"><span class="field-label">Server URL</span>
+        <input class="field font-plate" data-testid="backend-url" type="url" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://platewatch.example.org" .value=${s.backendUrl}
+          @change=${(e: Event) => void saveBackend({ backendUrl: (e.target as HTMLInputElement).value.trim() })} /></label>
+      <label class="block"><span class="field-label">Device token</span>
+        <input class="field font-plate" data-testid="backend-token" type="password" autocomplete="off" spellcheck="false" .value=${s.backendToken}
+          @change=${(e: Event) => void saveBackend({ backendToken: (e.target as HTMLInputElement).value.trim() })} /></label>
+      ${b.configured
+        ? html`<dl class="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-sm">
+            <dt class="text-neutral-600">Device key</dt><dd>${dev ? html`<span class="font-plate">${dev.keyId}</span> ${dev.status === 'approved' ? statusPill('permit_valid', 'Approved') : dev.status === 'revoked' ? statusPill('not_valid', 'Revoked') : statusPill('timing', 'Awaiting approval')}` : '—'}</dd>
+            <dt class="text-neutral-600">Waiting to send</dt><dd class="font-plate" data-testid="backend-pending">${b.pending}</dd>
+            <dt class="text-neutral-600">Last sync</dt><dd>${b.syncing ? 'syncing…' : b.lastSyncAt ? html`<span class="font-plate">${formatStamp(b.lastSyncAt)}</span>` : 'never'}</dd>
+          </dl>
+          ${dev && dev.status !== 'approved' ? banner('pending', 'Device key awaiting approval', html`A supervisor approves this device in the console (Devices). Until then infringements are issued and kept on this device; the server accepts their numbers once approved.`) : nothing}
+          ${b.lastError ? banner('alert', 'Last sync failed', b.lastError, 'backend-error') : nothing}
+          ${!s.officerNumber ? banner('alert', 'Officer number required', 'Set it above: it is needed to acknowledge hot-list alerts and to allocate infringement numbers.') : nothing}`
+        : nothing}
+      ${backendTest ? banner(backendTest.tone, backendTest.tone === 'active' ? 'Connection OK' : 'Connection failed', backendTest.text, 'backend-test-result') : nothing}
+      <div class="grid grid-cols-2 gap-2">
+        <button type="button" class="btn-secondary" data-testid="backend-test" ?disabled=${busy || !b.configured} @click=${() => void runBackendTest()}>${icon('refresh')} Test connection</button>
+        <button type="button" class="btn-secondary" data-testid="backend-sync" ?disabled=${b.syncing || !b.configured} @click=${() => void syncNow()}>${icon('share')} Sync now</button>
+      </div>
+      <button type="button" class="btn-ghost" ?disabled=${!b.configured} @click=${async () => { const n = await enqueueAll(); app.toast(`${n} record(s) queued for the backend.`, 'info'); void syncNow(); }}>Send every record on this device</button>
+      <p class="text-xs text-neutral-500">Scan records include number plates, locations and thumbnails; evidence images are sent only for issued infringements and acknowledged hot-list sightings.</p>
+    </section>`;
+  };
+
+  return {
+    async mount() {
+      unsubBackend = onBackendChange(() => app.update());
+      unsubGeo = geo.subscribe((s) => {
+        geoState = s;
+        app.update();
+      });
+      await refresh();
+    },
+    unmount() {
+      unsubBackend?.();
+      unsubGeo?.();
+      if (geoTesting) geo.stop();
+    },
+    render() {
+      const s = app.settings;
+      return html`${header({ title: 'Settings', back: () => app.back() })}
+        ${page(html`
+          <input ${ref(importRef)} type="file" accept="application/json,.json" class="hidden"
+            @change=${(e: Event) => {
+              const input = e.target as HTMLInputElement;
+              const f = input.files?.[0];
+              input.value = '';
+              if (f) void importBackup(f);
+            }} />
+
+          <section class="card">
+            <h2 class="section-title">Device & permissions</h2>
+            <dl class="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1 text-sm">
+              <dt class="text-neutral-600">Camera</dt><dd>${permChip(cameraPerm)}</dd>
+              <dt class="text-neutral-600">Location</dt><dd>${permChip(geoPerm)}</dd>
+              <dt class="text-neutral-600">Device time</dt><dd class="font-plate">${formatStamp(Date.now())}</dd>
+              <dt class="text-neutral-600">Time zone</dt><dd>${deviceTimeZone()}</dd>
+              <dt class="text-neutral-600">Secure context</dt><dd>${window.isSecureContext ? 'Yes' : html`<span class="inline-flex items-center gap-1 font-semibold text-alert-strong">${icon('alert', 'h-4 w-4')} No — camera and GPS need HTTPS</span>`}</dd>
+              ${storage
+                ? html`<dt class="text-neutral-600">Storage</dt><dd>${mb(storage.usage)} of ${mb(storage.quota)} · ${storage.persisted ? 'persistent' : html`<span class="inline-flex items-center gap-1 font-semibold text-alert-strong">${icon('alert', 'h-4 w-4')} may be cleared by the browser</span>`}</dd>`
+                : nothing}
+            </dl>
+            <div class="mt-3 grid grid-cols-2 gap-3">
+              <button type="button" class="btn-secondary" @click=${testGps}>${icon('pin')} ${geoTesting ? 'Stop GPS test' : 'Test GPS'}</button>
+              <button type="button" class="btn-secondary" @click=${testOcr} ?disabled=${ocrState === 'loading'}>
+                ${ocrState === 'loading' ? spinner() : icon('text')} ${ocrState === 'ready' ? 'OCR ready' : ocrState === 'error' ? 'OCR failed — retry' : 'Load OCR'}
+              </button>
+            </div>
+            ${geoTesting
+              ? html`<p class="mt-2 text-sm text-neutral-700">
+                  ${geoState.status === 'fix' ? html`<span class="font-plate">${formatLatLng(geoState.fix)}</span> · ±${geoState.fix.accuracy.toFixed(1)} m` : geoState.status === 'searching' ? 'Searching for GPS fix…' : 'message' in geoState ? geoState.message : geoState.status}
+                </p>`
+              : nothing}
+            ${storage && !storage.persisted
+              ? html`<button type="button" class="btn-secondary mt-3 w-full text-sm" @click=${async () => { await navigator.storage.persist?.(); await refresh(); }}>Request persistent storage</button>`
+              : nothing}
+          </section>
+
+          <section class="card mt-4 grid gap-3">
+            <h2 class="section-title">Display</h2>
+            <div class="grid grid-cols-2 gap-2" role="group" aria-label="Theme">
+              <button type="button" class="chip-button justify-center" aria-pressed=${s.theme !== 'dark'} data-testid="theme-light" @click=${() => void app.updateSettings({ theme: 'light' })}>Light</button>
+              <button type="button" class="chip-button justify-center" aria-pressed=${s.theme === 'dark'} data-testid="theme-dark" @click=${() => void app.updateSettings({ theme: 'dark' })}>Low light</button>
+            </div>
+            <p class="text-sm text-neutral-600">CivicMAPS light surfaces by default; low light uses the design system's dark theme for night patrols. The camera is always dark.</p>
+          </section>
+
+          <section class="card mt-4 grid gap-4">
+            <h2 class="section-title">Scanning</h2>
+            <label class="flex items-center justify-between gap-3">
+              <span><span class="block font-medium">Require GPS fix</span><span class="text-sm text-neutral-600">Block checks without a location</span></span>
+              <input type="checkbox" class="h-6 w-6 accent-primary" .checked=${s.requireLocation} @change=${(e: Event) => void app.updateSettings({ requireLocation: (e.target as HTMLInputElement).checked })} />
+            </label>
+            <label class="block">
+              <span class="field-label">Warn when GPS accuracy is worse than (metres)</span>
+              <input type="number" class="field" min="3" max="500" inputmode="numeric" .value=${String(s.accuracyWarnMetres)}
+                @change=${(e: Event) => void app.updateSettings({ accuracyWarnMetres: Math.max(3, Math.min(500, Math.round(Number((e.target as HTMLInputElement).value) || 25))) })} />
+            </label>
+            <label class="flex items-center justify-between gap-3">
+              <span class="font-medium">Vibration alerts</span>
+              <input type="checkbox" class="h-6 w-6 accent-primary" .checked=${s.vibrate} @change=${(e: Event) => void app.updateSettings({ vibrate: (e.target as HTMLInputElement).checked })} />
+            </label>
+            <label class="flex items-center justify-between gap-3">
+              <span class="font-medium">Sound alerts</span>
+              <input type="checkbox" class="h-6 w-6 accent-primary" .checked=${s.sound} @change=${(e: Event) => void app.updateSettings({ sound: (e.target as HTMLInputElement).checked })} />
+            </label>
+          </section>
+
+          <section class="card mt-4 grid gap-3" data-testid="diagnostics">
+            <h2 class="section-title">Field diagnostics</h2>
+            <label class="flex items-center justify-between gap-3">
+              <span><span class="block font-medium">Record diagnostics</span><span class="text-sm text-neutral-600">Camera, plate reading, GPS, battery and heat measurements for field tests. Shown as DIAG on the camera.</span></span>
+              <input type="checkbox" class="h-6 w-6 accent-primary" .checked=${s.diagnostics} @change=${(e: Event) => void app.updateSettings({ diagnostics: (e.target as HTMLInputElement).checked })} />
+            </label>
+            <p class="text-sm text-neutral-600">${diagCount} event(s) recorded on this device.</p>
+            <button type="button" class="btn-secondary" ?disabled=${busy || !diagCount} @click=${() => void exportDiagnostics()}>${icon('share')} Export diagnostics</button>
+            <button type="button" class="btn-secondary" ?disabled=${!diagCount} @click=${() => void clearDiag()}>${icon('trash')} Clear diagnostics</button>
+            <p class="text-xs text-neutral-500">Diagnostics include number plates, OCR text and locations. They stay on this device unless you export them.</p>
+          </section>
+
+          <section class="card mt-4 grid gap-3" data-testid="officer">
+            <h2 class="section-title">Officer</h2>
+            <label class="block"><span class="field-label">Officer number</span>
+              <input class="field font-plate" data-testid="officer-number" inputmode="numeric" maxlength="12" autocomplete="off" .value=${s.officerNumber}
+                @change=${(e: Event) => void app.updateSettings({ officerNumber: (e.target as HTMLInputElement).value.trim() })} /></label>
+            <p class="text-xs text-neutral-600">Required to acknowledge hot-list alerts. Development build only: inside EnforcementMAPS the officer number comes from your sign-in.</p>
+          </section>
+
+          ${backendSection()}
+
+          <section class="card mt-4 grid gap-3" data-testid="list-rules">
+            <h2 class="section-title">List rules</h2>
+            ${policyContext().mode === 'development'
+              ? banner('pending', 'Development build', html`Every list can be imported, created, edited and deleted in PlateWatch. Inside EnforcementMAPS, importing moves to CommandMAPS (team leaders and parking services management, with authorisation); imported lists are read-only on the device; officers create timed lists for the day only.`)
+              : banner('pending', 'EnforcementMAPS', html`Lists are imported in CommandMAPS and cannot be edited here. You can create a timed list for today's patrol on segments without paid parking.`)}
+            ${canRemoveTagsOnDevice(policyContext())
+              ? html`<button type="button" class="btn-secondary" data-testid="settings-tags" @click=${() => app.navigate('/tags')}>${icon('shield')} Tagged vehicles</button>`
+              : nothing}
+          </section>
+
+          <section class="card mt-4 grid gap-3">
+            <h2 class="section-title">Data retention</h2>
+            <label class="block">
+              <span class="field-label">Auto-delete scan records after (days, 0 = keep)</span>
+              <input type="number" class="field" min="0" max="3650" inputmode="numeric" .value=${String(s.retentionDays)}
+                @change=${(e: Event) => void app.updateSettings({ retentionDays: Math.max(0, Math.min(3650, Math.round(Number((e.target as HTMLInputElement).value) || 0))) })} />
+            </label>
+            <button type="button" class="btn-secondary" @click=${purgeNow}>${icon('trash')} Delete old records now</button>
+          </section>
+
+          <section class="card mt-4 grid gap-3">
+            <h2 class="section-title">Backup</h2>
+            <label class="flex min-h-11 items-center gap-3 text-sm">
+              <input type="checkbox" class="h-6 w-6 accent-primary" data-testid="include-dismissed" .checked=${includeDismissed} ?disabled=${!dismissedCount}
+                @change=${(e: Event) => { includeDismissed = (e.target as HTMLInputElement).checked; app.update(); }} />
+              <span>Include dismissed captures <span class="text-neutral-600">(${dismissedCount}${dismissedCount ? ', with evidence images' : ''})</span></span>
+            </label>
+            <button type="button" class="btn-secondary" ?disabled=${busy} @click=${() => void exportBackup(false)}>${icon('share')} Export lists</button>
+            <button type="button" class="btn-secondary" ?disabled=${busy} @click=${() => void exportBackup(true)}>${icon('share')} Export lists + scan records</button>
+            <button type="button" class="btn-secondary" ?disabled=${busy} @click=${() => importRef.value?.click()}>${icon('upload')} Import backup</button>
+            ${canImportOnDevice(policyContext()) ? html`<button type="button" class="btn-secondary" data-testid="settings-import-lists" @click=${() => app.navigate('/import')}>${icon('upload')} Import lists from CSV / CivicMAPS files</button>` : nothing}
+            <p class="text-xs text-neutral-500">All data stays on this device unless you export it. Backups containing scan records include evidence images, locations and number plates — handle as personal information.</p>
+          </section>
+
+          <p class="mt-6 text-center text-xs text-neutral-600">PlateWatch <span class="font-plate">v${__APP_VERSION__}</span></p>
+        `)}`;
+    },
+  };
+}
