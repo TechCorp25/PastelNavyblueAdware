@@ -14,6 +14,8 @@ import { councilDay, recordResponse, registerSafety, upsertHit, type SafetyConfi
 import { acceptBundle, recordInfringementEvent, VOID_REASONS, type BundleIn } from './verify';
 import { officerDigits } from '../src/lib/inNumber';
 import type { PaymentProvider } from './payments';
+import type { ObjectStorage } from './storage';
+import { cookieValue, OIDC_STATE_COOKIE_NAME, USER_SESSION_COOKIE, type UserAuthService } from './userAuth';
 
 export interface Config {
   council: string;
@@ -23,6 +25,10 @@ export interface Config {
   corsOrigins: string[];
   /** Optional adapter; undefined keeps payment lookup off. */
   paymentProvider?: PaymentProvider;
+  /** S3-compatible or local-disk storage for thumbnails and evidence photos. */
+  storage?: ObjectStorage;
+  /** Standard OIDC login plus an explicit development-only stand-in. */
+  userAuth: UserAuthService;
   /** Built PlateWatch app (dist/) to serve at /, if present. */
   appDir?: string;
   /** Console static files. */
@@ -87,6 +93,42 @@ export function createApp(db: Db, cfg: Config) {
     return { ok: true, council: cfg.council, version: cfg.version, time: new Date(now()).toISOString() };
   });
 
+  r.on('GET', '/api/auth/session', async (c) => {
+    const user = cfg.userAuth.session(cookieValue(c.req.headers.cookie, USER_SESSION_COOKIE));
+    return {
+      mode: cfg.userAuth.mode,
+      developmentSignInEnabled: cfg.userAuth.developmentSignInEnabled,
+      authenticated: !!user,
+      user,
+    };
+  });
+
+  r.on('POST', '/api/auth/dev-signin', async (c) => {
+    const origin = c.req.headers.origin;
+    if (origin && c.req.headers.host && new URL(origin).host !== c.req.headers.host) throw new HttpError(403, 'origin', 'Sign-in requests must come from this site.');
+    if (!cfg.userAuth.developmentSignInEnabled) throw new HttpError(404, 'not_found', 'Development sign-in is disabled.');
+    const setCookie = cfg.userAuth.createDevelopmentSession();
+    send(c.res, 200, { mode: 'development', authenticated: true }, { 'Set-Cookie': setCookie, 'Cache-Control': 'no-store' });
+  });
+
+  r.on('GET', '/api/auth/oidc/start', async (c) => {
+    if (cfg.userAuth.mode !== 'oidc') throw new HttpError(404, 'not_found', 'OIDC sign-in is not enabled.');
+    const auth = await cfg.userAuth.beginOidcSignIn();
+    send(c.res, 302, undefined, { Location: auth.url, 'Set-Cookie': auth.setCookie, 'Cache-Control': 'no-store' });
+  });
+
+  r.on('GET', '/api/auth/oidc/callback', async (c) => {
+    if (cfg.userAuth.mode !== 'oidc') throw new HttpError(404, 'not_found', 'OIDC sign-in is not enabled.');
+    const sessionCookie = await cfg.userAuth.completeOidcSignIn(c.url.searchParams, cookieValue(c.req.headers.cookie, OIDC_STATE_COOKIE_NAME));
+    send(c.res, 302, undefined, { Location: '/', 'Set-Cookie': sessionCookie, 'Cache-Control': 'no-store' });
+  });
+
+  r.on('POST', '/api/auth/signout', async (c) => {
+    const origin = c.req.headers.origin;
+    if (origin && c.req.headers.host && new URL(origin).host !== c.req.headers.host) throw new HttpError(403, 'origin', 'Sign-out requests must come from this site.');
+    send(c.res, 200, { authenticated: false }, { 'Set-Cookie': cfg.userAuth.clearCookie(), 'Cache-Control': 'no-store' });
+  });
+
   /* ─────────────────────────── Device API ─────────────────────────── */
 
   r.on('POST', '/api/devices/register', async (c) => {
@@ -143,16 +185,19 @@ export function createApp(db: Db, cfg: Config) {
         }
         const { thumbJpegBase64, ...data } = s;
         const loc = s.meta?.location ?? null;
+        const thumb = thumbJpegBase64 ? Buffer.from(String(thumbJpegBase64), 'base64') : null;
+        const thumbKey = thumb && cfg.storage ? `scans/${keyId}/${id}/thumb.jpg` : null;
+        if (thumb && thumbKey) await cfg.storage!.put(thumbKey, thumb, 'image/jpeg');
         await q.query(
-          `insert into scans (id, device_key_id, officer_number, list_id, plate, plate_key, outcome, captured_at, lat, lng, accuracy_m, sha256, observation_id, thumb_jpeg, data)
-           values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+          `insert into scans (id, device_key_id, officer_number, list_id, plate, plate_key, outcome, captured_at, lat, lng, accuracy_m, sha256, observation_id, thumb_jpeg, thumb_key, data)
+           values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
            on conflict (id) do update set plate = excluded.plate, plate_key = excluded.plate_key, outcome = excluded.outcome, observation_id = excluded.observation_id,
-             thumb_jpeg = coalesce(excluded.thumb_jpeg, scans.thumb_jpeg), data = excluded.data, updated_at = now()
+             thumb_jpeg = coalesce(excluded.thumb_jpeg, scans.thumb_jpeg), thumb_key = coalesce(excluded.thumb_key, scans.thumb_key), data = excluded.data, updated_at = now()
            where scans.sha256 = excluded.sha256`,
           [
             id, keyId, str(s.officerNumber, 12) || null, str(s.listId, 64), normalisePlate(str(s.plate, 16)), plateKey(str(s.plate, 16)), str(s.outcome, 40), new Date(capturedAt),
             num(loc?.latitude), num(loc?.longitude), num(loc?.accuracy), str(s.sha256, 64), str(s.observationId, 64) || null,
-            thumbJpegBase64 ? Buffer.from(String(thumbJpegBase64), 'base64') : null, JSON.stringify(data),
+            cfg.storage ? null : thumb, thumbKey, JSON.stringify(data),
           ],
         );
         accepted.scans.push(id);
@@ -230,14 +275,22 @@ export function createApp(db: Db, cfg: Config) {
   });
 
   r.on('PUT', '/api/evidence/:scanId', async (c) => {
-    needDevice(c);
+    const keyId = needDevice(c);
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(c.params.scanId ?? '')) throw new HttpError(422, 'scan_id', 'Invalid scan id.');
     const want = str(c.req.headers['x-content-sha256'], 64);
     const bytes = await c.raw(15 * MB);
     const got = createHash('sha256').update(bytes).digest('hex');
     if (got !== want) throw new HttpError(422, 'sha256', 'Evidence bytes do not match X-Content-SHA256.');
     const scan = (await db.query<{ sha256: string }>('select sha256 from scans where id = $1', [c.params.scanId])).rows[0];
     if (scan && scan.sha256 !== got) throw new HttpError(422, 'sha256', 'Evidence does not match the SHA-256 recorded at capture.');
-    await db.query('insert into evidence (scan_id, sha256, mime, bytes) values ($1,$2,$3,$4) on conflict (scan_id) do nothing', [c.params.scanId, got, str(c.req.headers['content-type'], 60) || 'image/jpeg', bytes]);
+    const mime = str(c.req.headers['content-type'], 60) || 'image/jpeg';
+    if (cfg.storage) {
+      const objectKey = `evidence/${keyId}/${c.params.scanId}.jpg`;
+      await cfg.storage.put(objectKey, bytes, mime);
+      await db.query('insert into evidence (scan_id, sha256, mime, bytes, object_key) values ($1,$2,$3,null,$4) on conflict (scan_id) do nothing', [c.params.scanId, got, mime, objectKey]);
+    } else {
+      await db.query('insert into evidence (scan_id, sha256, mime, bytes) values ($1,$2,$3,$4) on conflict (scan_id) do nothing', [c.params.scanId, got, mime, bytes]);
+    }
     return { scanId: c.params.scanId, sha256: got, verifiedAgainstCapture: !!scan };
   });
 
@@ -384,7 +437,7 @@ export function createApp(db: Db, cfg: Config) {
     await staffAuth(c);
     const limit = Math.min(500, Number(c.url.searchParams.get('limit')) || 100);
     const rows = await db.query(
-      `select s.id, s.plate, s.outcome, s.captured_at, s.officer_number, s.list_id, s.lat, s.lng, s.accuracy_m, (s.thumb_jpeg is not null) as has_thumb, (e.scan_id is not null) as has_evidence, s.data->'payment' as payment
+      `select s.id, s.plate, s.outcome, s.captured_at, s.officer_number, s.list_id, s.lat, s.lng, s.accuracy_m, (s.thumb_jpeg is not null or s.thumb_key is not null) as has_thumb, (e.scan_id is not null) as has_evidence, s.data->'payment' as payment
        from scans s left join evidence e on e.scan_id = s.id order by s.captured_at desc limit $1`,
       [limit],
     );
@@ -393,16 +446,21 @@ export function createApp(db: Db, cfg: Config) {
 
   r.on('GET', '/api/console/scans/:id/thumb', async (c) => {
     await staffAuth(c);
-    const row = (await db.query<{ thumb_jpeg: Buffer | null }>('select thumb_jpeg from scans where id = $1', [c.params.id])).rows[0];
-    if (!row?.thumb_jpeg) throw new HttpError(404, 'not_found', 'No thumbnail.');
-    send(c.res, 200, row.thumb_jpeg, { 'Content-Type': 'image/jpeg', 'Cache-Control': 'private, max-age=3600' });
+    const row = (await db.query<{ thumb_jpeg: Buffer | null; thumb_key: string | null }>('select thumb_jpeg, thumb_key from scans where id = $1', [c.params.id])).rows[0];
+    const stored = row?.thumb_key && cfg.storage ? await cfg.storage.get(row.thumb_key) : null;
+    const bytes = stored?.bytes ?? row?.thumb_jpeg;
+    if (!bytes) throw new HttpError(404, 'not_found', 'No thumbnail.');
+    send(c.res, 200, bytes, { 'Content-Type': stored?.contentType ?? 'image/jpeg', 'Cache-Control': 'private, max-age=3600' });
   });
 
   r.on('GET', '/api/console/evidence/:scanId', async (c) => {
     await staffAuth(c);
-    const row = (await db.query<{ bytes: Buffer; mime: string; sha256: string }>('select bytes, mime, sha256 from evidence where scan_id = $1', [c.params.scanId])).rows[0];
+    const row = (await db.query<{ bytes: Buffer | null; object_key: string | null; mime: string; sha256: string }>('select bytes, object_key, mime, sha256 from evidence where scan_id = $1', [c.params.scanId])).rows[0];
     if (!row) throw new HttpError(404, 'not_found', 'Evidence not uploaded yet.');
-    send(c.res, 200, row.bytes, { 'Content-Type': row.mime, 'X-Content-SHA256': row.sha256, 'Cache-Control': 'private, max-age=3600' });
+    const stored = row.object_key && cfg.storage ? await cfg.storage.get(row.object_key) : null;
+    const bytes = stored?.bytes ?? row.bytes;
+    if (!bytes) throw new HttpError(404, 'not_found', 'Evidence object is missing.');
+    send(c.res, 200, bytes, { 'Content-Type': stored?.contentType ?? row.mime, 'X-Content-SHA256': row.sha256, 'Cache-Control': 'private, max-age=3600' });
   });
 
   r.on('GET', '/api/console/paid-sessions', async (c) => {

@@ -15,6 +15,7 @@
  *   PORT                         default 8787
  */
 import { existsSync, readFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -23,6 +24,8 @@ import { createApp } from './app';
 import { createPool, migrate } from './db';
 import { runWatchdog, type SafetyConfig } from './safety';
 import { createTestPaymentProvider } from './payments';
+import { createObjectStorage } from './storage';
+import { UserAuthService } from './userAuth';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const env = process.env;
@@ -54,6 +57,20 @@ const db = createPool(databaseUrl, { ca: dbCa });
 const applied = await migrate(db);
 if (applied.length) console.log(`[platewatch-server] migrations applied: ${applied.join(', ')}`);
 const paymentProvider = env.PLATEWATCH_PAYMENT_PROVIDER?.trim().toLowerCase() === 'test' ? createTestPaymentProvider(db) : undefined;
+const storage = createObjectStorage(env);
+const authMode = env.PLATEWATCH_AUTH_MODE?.trim().toLowerCase() === 'oidc' ? 'oidc' : 'development';
+const sessionSecret = env.SESSION_SECRET?.trim()
+  || (env.NODE_ENV === 'production' ? required('SESSION_SECRET', 32) : randomBytes(32).toString('base64url'));
+const userAuth = new UserAuthService({
+  mode: authMode,
+  issuer: env.PLATEWATCH_OIDC_ISSUER?.trim(),
+  clientId: env.PLATEWATCH_OIDC_CLIENT_ID?.trim(),
+  clientSecret: env.PLATEWATCH_OIDC_CLIENT_SECRET,
+  redirectUri: env.PLATEWATCH_OIDC_REDIRECT_URI?.trim(),
+  sessionSecret,
+  secureCookies: env.PLATEWATCH_COOKIE_SECURE ? env.PLATEWATCH_COOKIE_SECURE === 'true' : !!env.PLATEWATCH_OIDC_REDIRECT_URI?.startsWith('https://'),
+  developmentSignIn: env.PLATEWATCH_DEV_SIGNIN !== 'false',
+});
 
 const intEnv = (name: string, fallback: number) => (Number.isFinite(Number(env[name])) && env[name] !== '' && env[name] !== undefined ? Number(env[name]) : fallback);
 const safety: SafetyConfig = {
@@ -70,6 +87,8 @@ const handler = createApp(db, {
   deviceToken,
   consoleToken,
   paymentProvider,
+  storage,
+  userAuth,
   corsOrigins: (env.PLATEWATCH_CORS_ORIGINS ?? '*').split(',').map((s) => s.trim()).filter(Boolean),
   appDir: existsSync(resolve(appDirCandidate, 'index.html')) ? appDirCandidate : undefined,
   consoleDir,

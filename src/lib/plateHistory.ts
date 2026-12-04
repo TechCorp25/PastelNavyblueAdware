@@ -1,4 +1,5 @@
 import { comparePlates, plateKey } from './plate';
+import { effectivePayment, offenceFor } from './offence';
 import type { Observation, PlateList, ScanRecord } from './types';
 
 export function scanLocalDay(scan: ScanRecord): string {
@@ -10,30 +11,39 @@ export interface DaySummary {
   scans: number;
   firstObservations: number;
   repeatObservations: number;
+  alerts: number;
   potentialOverstays: number;
   hotListHits: number;
   pendingDelivery: number;
 }
 
-export function summaryForDay(scans: readonly ScanRecord[], day: string): DaySummary {
+function scanHasAlert(scan: ScanRecord, observations: readonly Observation[]): boolean {
+  if (scan.outcome === 'overstay' || scan.outcome === 'hot_sighting' || !!scan.lookalikes?.length) return true;
+  if (!scan.observationId) return false;
+  const observation = observations.find((item) => item.id === scan.observationId);
+  if (!observation) return false;
+  const payment = scan.payment ? effectivePayment(scan.payment, scan.meta.capturedAt) : observation.payment;
+  return !!offenceFor({ ...observation, ...(payment ? { payment } : {}) }, scan.meta.capturedAt);
+}
+
+export function summaryForDay(scans: readonly ScanRecord[], day: string, observations: readonly Observation[] = []): DaySummary {
   const rows = scans.filter((scan) => scanLocalDay(scan) === day);
   return {
     day,
     scans: rows.length,
     firstObservations: rows.filter((scan) => scan.outcome === 'recorded').length,
     repeatObservations: rows.filter((scan) => scan.outcome === 'within_allowance').length,
+    alerts: rows.filter((scan) => scanHasAlert(scan, observations)).length,
     potentialOverstays: rows.filter((scan) => scan.outcome === 'overstay').length,
     hotListHits: rows.filter((scan) => scan.outcome === 'hot_sighting').length,
     pendingDelivery: rows.filter((scan) => scan.infringement?.sync === 'pending').length,
   };
 }
 
-export function alertScansForDay(scans: readonly ScanRecord[], day: string): ScanRecord[] {
+export function alertScansForDay(scans: readonly ScanRecord[], day: string, observations: readonly Observation[] = []): ScanRecord[] {
   return scans
     .filter((scan) => scanLocalDay(scan) === day)
-    .filter((scan) => scan.outcome === 'overstay'
-      || scan.outcome === 'hot_sighting'
-      || scan.lookalikes?.some((item) => item.choice === 'same' || item.choice === 'hot_confirmed'))
+    .filter((scan) => scanHasAlert(scan, observations))
     .sort((a, b) => b.meta.capturedAt - a.meta.capturedAt);
 }
 

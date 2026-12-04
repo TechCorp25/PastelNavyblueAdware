@@ -9,6 +9,7 @@ import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { createApp } from '../server/app';
+import { UserAuthService } from '../server/userAuth';
 import { raiseOverdueSoftCode1, runWatchdog, type SafetyConfig } from '../server/safety';
 import { createPool, migrate, type Db } from '../server/db';
 import { newObservation } from '../src/lib/engine';
@@ -97,7 +98,7 @@ describe.runIf(!!URL_)('PlateWatch backend (PostgreSQL)', () => {
     db = createPool(URL_!);
     await db.query('drop schema public cascade; create schema public;');
     await migrate(db);
-    const handler = createApp(db, { council: 'com', deviceToken: DEVICE, consoleToken: CONSOLE, corsOrigins: ['*'], consoleDir: 'server/console', version: 'test', now: () => t(9), safety: SAFETY });
+    const handler = createApp(db, { council: 'com', deviceToken: DEVICE, consoleToken: CONSOLE, corsOrigins: ['*'], consoleDir: 'server/console', version: 'test', now: () => t(9), safety: SAFETY, userAuth: new UserAuthService({ mode: 'development', sessionSecret: 'test-session-secret-12345678901234567890', secureCookies: false, developmentSignIn: false }) });
     server = createServer((req, res) => void handler(req, res));
     await new Promise<void>((r) => server.listen(0, r));
     base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -500,7 +501,7 @@ describe.runIf(!!URL_)('device sync against the backend (PostgreSQL)', () => {
 
   beforeAll(async () => {
     db = createPool(URL_!);
-    const handler = createApp(db, { council: 'com', deviceToken: DEVICE, consoleToken: CONSOLE, corsOrigins: ['*'], consoleDir: 'server/console', version: 'test', safety: SAFETY });
+    const handler = createApp(db, { council: 'com', deviceToken: DEVICE, consoleToken: CONSOLE, corsOrigins: ['*'], consoleDir: 'server/console', version: 'test', safety: SAFETY, userAuth: new UserAuthService({ mode: 'development', sessionSecret: 'test-session-secret-12345678901234567890', secureCookies: false, developmentSignIn: false }) });
     server = createServer((req, res) => void handler(req, res));
     await new Promise<void>((r) => server.listen(0, r));
     base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
